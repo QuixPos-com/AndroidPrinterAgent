@@ -69,6 +69,14 @@ object PrinterProtocol {
         cachedMeta.clear()
     }
 
+    fun retainCacheFor(activeIps: Collection<String>) {
+        val activeSet = activeIps.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        cachedMeta.keys.retainAll(activeSet)
+        for ((ip, meta) in cachedMeta) {
+            cachedMeta[ip] = meta.copy(updatedAtMs = 0L)
+        }
+    }
+
     fun isValidPrinterTarget(target: String): Boolean {
         val clean = target.trim()
         if (clean.isEmpty()) return false
@@ -107,7 +115,7 @@ object PrinterProtocol {
                 model = cached?.model ?: "",
                 serial = cached?.serial ?: "",
                 labelLength = cached?.labelLength,
-                type = "zpl",
+                type = cached?.type ?: "zpl",
                 status = "printing",
                 ready = true
             )
@@ -200,13 +208,24 @@ object PrinterProtocol {
         )
     }
 
-    fun queryEscPosPrinter(ip: String, connectTimeoutMs: Int = 1000): PrinterInfo? {
+    private data class EscPosQueryResult(
+        val info: PrinterInfo?,
+        val connected: Boolean
+    )
+
+    private fun queryEscPosPrinterInternal(
+        ip: String,
+        connectTimeoutMs: Int = 1000,
+        readTimeoutMs: Int = 500
+    ): EscPosQueryResult {
         val (host, port) = parseHostPort(ip)
+        var connected = false
         return try {
             Socket().use { socket ->
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
-                socket.soTimeout = 400
+                connected = true
+                socket.soTimeout = readTimeoutMs.coerceAtMost(500)
                 val out = socket.getOutputStream()
                 val escCmd = byteArrayOf(
                     0x1D.toByte(), 0x49.toByte(), 66.toByte(),
@@ -218,12 +237,14 @@ object PrinterProtocol {
 
                 val escBytes = ArrayList<Byte>()
                 val buf = ByteArray(1024)
-                val deadline = System.currentTimeMillis() + 500L
+                val deadline = System.currentTimeMillis() + readTimeoutMs.toLong()
                 val input = socket.getInputStream()
 
                 while (System.currentTimeMillis() < deadline) {
                     val n = try {
                         input.read(buf)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        if (escBytes.isNotEmpty()) break else continue
                     } catch (_: Exception) {
                         break
                     }
@@ -245,14 +266,18 @@ object PrinterProtocol {
                         updatedAtMs = System.currentTimeMillis(),
                         type = "escpos"
                     )
-                    info
+                    EscPosQueryResult(info = info, connected = true)
                 } else {
-                    null
+                    EscPosQueryResult(info = null, connected = true)
                 }
             }
         } catch (_: Exception) {
-            null
+            EscPosQueryResult(info = null, connected = connected)
         }
+    }
+
+    fun queryEscPosPrinter(ip: String, connectTimeoutMs: Int = 1000, readTimeoutMs: Int = 500): PrinterInfo? {
+        return queryEscPosPrinterInternal(ip, connectTimeoutMs, readTimeoutMs).info
     }
 
     fun probeEscPosPrinter(ip: String): PrinterInfo? = queryEscPosPrinter(ip, 350)
@@ -360,7 +385,7 @@ object PrinterProtocol {
         val cached = cachedMeta[ip]
 
         if (cached?.type == "escpos") {
-            val escInfo = queryEscPosPrinter(ip, 1500)
+            val escInfo = queryEscPosPrinter(ip, connectTimeoutMs = 1500, readTimeoutMs = 1200)
             return escInfo ?: offlineInfo.copy(
                 type = "escpos",
                 model = cached.model,
@@ -368,20 +393,27 @@ object PrinterProtocol {
             )
         }
 
-        val zplInfo = queryZplInfo(ip, host, port, cached)
-        if (!zplInfo.errors.unreachable) {
-            return zplInfo
-        }
-
-        // If ZPL query did not respond and we don't know it's a confirmed ZPL printer, try ESC/POS
-        if (cached == null || cached.type != "zpl" || cached.model.isEmpty()) {
-            val escInfo = queryEscPosPrinter(ip, 1000)
-            if (escInfo != null) {
-                return escInfo
+        if (cached?.type == "zpl" && cached.model.isNotEmpty()) {
+            val zplInfo = queryZplInfo(ip, host, port, cached)
+            return if (zplInfo.errors.unreachable) {
+                zplInfo.copy(model = cached.model, serial = cached.serial)
+            } else {
+                zplInfo
             }
         }
 
-        return zplInfo
+        // Unknown printer type: probe ESC/POS first because ESC/POS GS I bytes are ignored by ZPL
+        // printers, whereas sending ZPL text to an Epson ESC/POS printer pollutes its buffer and
+        // causes an immediately following ESC/POS connection on port 9100 to fail.
+        val escRes = queryEscPosPrinterInternal(ip, connectTimeoutMs = 1200, readTimeoutMs = 800)
+        if (escRes.info != null) {
+            return escRes.info
+        }
+        if (!escRes.connected) {
+            return offlineInfo
+        }
+
+        return queryZplInfo(ip, host, port, cached)
     }
 
     fun sendZPL(ip: String, zpl: String) {

@@ -241,7 +241,7 @@ internal class AgentPrinterPoller(private val engine: AgentEngine) {
                         engine.logf("postState HTTP $code: ${errText.trim()}")
                     } else {
                         val labelLenStr = info.labelLength?.toString() ?: "null"
-                        engine.logf("Posted printer state upstream: HTTP $code (model=\"${info.model}\" serial=\"${info.serial}\" type=\"zpl\" labelLength=$labelLenStr)")
+                        engine.logf("Posted printer state upstream: HTTP $code (model=\"${info.model}\" serial=\"${info.serial}\" type=\"${info.type.ifEmpty { "zpl" }}\" labelLength=$labelLenStr)")
                     }
                 }
             } catch (e: Exception) {

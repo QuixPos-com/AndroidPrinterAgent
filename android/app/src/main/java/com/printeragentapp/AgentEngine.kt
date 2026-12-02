@@ -404,12 +404,16 @@ class AgentEngine private constructor(internal val appContext: Context) {
     }
 
     fun reconnectPrinters() {
-        PrinterProtocol.clearCache()
+        val activePrinters = getPrinters()
+        PrinterProtocol.retainCacheFor(activePrinters)
         BlePrinterManager.disconnect()
         mu.lock()
+        val existingPrimary = printersInfo[cfg.printerIp]
         lastPrinterInfo = PrinterInfo(
             ip = cfg.printerIp,
-            type = "zpl",
+            model = existingPrimary?.model ?: "",
+            serial = existingPrimary?.serial ?: "",
+            type = existingPrimary?.type?.ifEmpty { "zpl" } ?: "zpl",
             status = "connecting"
         )
         printerReady = false
@@ -675,7 +679,7 @@ class AgentEngine private constructor(internal val appContext: Context) {
             put("printerIp", cfgSnap.printerIp)
             put("printerSerial", primaryInfo.serial)
             put("printerModel", primaryInfo.model)
-            put("printerType", "zpl")
+            put("printerType", primaryInfo.type.ifEmpty { "zpl" })
             put("printerReady", readyNow)
             put("printerStatus", st)
             if (primaryInfo.labelLength != null) {
