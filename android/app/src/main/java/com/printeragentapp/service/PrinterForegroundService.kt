@@ -1,4 +1,4 @@
-package com.printeragentapp
+package com.printeragentapp.service
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -13,9 +13,15 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.printeragentapp.MainActivity
+import com.printeragentapp.R
+import com.printeragentapp.agent.AgentEngine
+import com.printeragentapp.agent.AgentListener
+import com.printeragentapp.printer.ble.BlePrinterClient
+import org.json.JSONArray
 import org.json.JSONObject
 
-class PrinterForegroundService : Service(), AgentEngine.AgentListener {
+class PrinterForegroundService : Service(), AgentListener {
 
     companion object {
         const val CHANNEL_ID = "zebra_agent_status_channel"
@@ -58,6 +64,77 @@ class PrinterForegroundService : Service(), AgentEngine.AgentListener {
         engine.addListener(this)
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopAgentService()
+                return START_NOT_STICKY
+            }
+            ACTION_RELOAD -> {
+                Thread { engine.reloadFromStorage() }.start()
+            }
+            else -> {
+                startAgentForeground()
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        isForegroundRunning = false
+        releaseLocks()
+        engine.removeListener(this)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onLog(line: String) {
+        // Notification only needs to update on state changes
+    }
+
+    override fun onStateChanged(snapshot: JSONObject) = updateNotification()
+
+    override fun onEvent(type: String, data: Any?) = updateNotification()
+
+    private fun startAgentForeground() {
+        isForegroundRunning = true
+        acquireLocks()
+        val notification = buildStatusNotification(engine.getSnapshot())
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val fgsType = if (BlePrinterClient.hasPermissions(applicationContext)) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (_: Exception) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        engine.start()
+        updateNotification()
+    }
+
+    private fun stopAgentService() {
+        isForegroundRunning = false
+        releaseLocks()
+        engine.removeListener(this)
+        engine.stop()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+
     private fun acquireLocks() {
         try {
             if (wakeLock == null) {
@@ -94,86 +171,13 @@ class PrinterForegroundService : Service(), AgentEngine.AgentListener {
 
     private fun releaseLocks() {
         try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
+            if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
         }
         try {
-            if (wifiLock?.isHeld == true) {
-                wifiLock?.release()
-            }
+            if (wifiLock?.isHeld == true) wifiLock?.release()
         } catch (_: Exception) {
         }
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                isForegroundRunning = false
-                releaseLocks()
-                engine.removeListener(this)
-                engine.stop()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    stopForeground(true)
-                }
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_RELOAD -> {
-                Thread { engine.reloadFromStorage() }.start()
-            }
-            else -> {
-                isForegroundRunning = true
-                acquireLocks()
-                val notification = buildStatusNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val fgsType = if (BlePrinterManager.hasBluetoothPermissions(applicationContext)) {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                    } else {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    }
-                    try {
-                        startForeground(NOTIFICATION_ID, notification, fgsType)
-                    } catch (_: Exception) {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        )
-                    }
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-                engine.start()
-                updateNotification()
-            }
-        }
-        return START_STICKY
-    }
-
-    override fun onDestroy() {
-        isForegroundRunning = false
-        releaseLocks()
-        engine.removeListener(this)
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onLog(line: String) {
-        // Notification only needs to update on state changes
-    }
-
-    override fun onStateChanged(snapshot: JSONObject) {
-        updateNotification()
-    }
-
-    override fun onEvent(type: String, data: Any?) {
-        updateNotification()
     }
 
     private fun createNotificationChannel() {
@@ -191,8 +195,8 @@ class PrinterForegroundService : Service(), AgentEngine.AgentListener {
         }
     }
 
-    private fun buildStatusNotification(): Notification {
-        val (title, body) = engine.getNotificationSummary()
+    private fun buildStatusNotification(snapshot: JSONObject): Notification {
+        val (title, body) = formatNotificationSummary(snapshot)
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -204,25 +208,8 @@ class PrinterForegroundService : Service(), AgentEngine.AgentListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val reloadIntent = Intent(this, PrinterForegroundService::class.java).apply {
-            action = ACTION_RELOAD
-        }
-        val pendingReload = PendingIntent.getService(
-            this,
-            1,
-            reloadIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = Intent(this, PrinterForegroundService::class.java).apply {
-            action = ACTION_STOP
-        }
-        val pendingStop = PendingIntent.getService(
-            this,
-            2,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pendingReload = serviceActionPendingIntent(requestCode = 1, action = ACTION_RELOAD)
+        val pendingStop = serviceActionPendingIntent(requestCode = 2, action = ACTION_STOP)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -239,11 +226,52 @@ class PrinterForegroundService : Service(), AgentEngine.AgentListener {
             .build()
     }
 
+    private fun serviceActionPendingIntent(requestCode: Int, action: String): PendingIntent {
+        val intent = Intent(this, PrinterForegroundService::class.java).apply {
+            this.action = action
+        }
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun formatNotificationSummary(snap: JSONObject): Pair<String, String> {
+        val isPairedNow = snap.optBoolean("paired", false)
+        val isBackendConn = snap.optBoolean("backendConnected", false)
+        val agentLabel = snap.optString("agentName", "").ifEmpty { "Nicht gekoppelt" }
+        val printersArr = snap.optJSONArray("printers") ?: JSONArray()
+
+        val title = when {
+            !isPairedNow -> "QuixPos Agent • Nicht gekoppelt"
+            isBackendConn -> "QuixPos Agent • Verbunden ($agentLabel)"
+            else -> "QuixPos Agent • Verbindungsaufbau ($agentLabel)"
+        }
+
+        if (printersArr.length() == 0) {
+            return Pair(title, "Keine Drucker konfiguriert")
+        }
+
+        val lines = ArrayList<String>(printersArr.length())
+        for (i in 0 until printersArr.length()) {
+            val printer = printersArr.optJSONObject(i) ?: continue
+            val ip = printer.optString("ip", "")
+            val model = printer.optString("model", "")
+            val status = printer.optString("status", "unpolled")
+            val label = if (model.isNotEmpty()) "$model ($ip)" else ip
+            lines.add("$label: ${status.uppercase()}")
+        }
+
+        return Pair(title, lines.joinToString("\n"))
+    }
+
     private fun updateNotification() {
         if (!isForegroundRunning) return
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(NOTIFICATION_ID, buildStatusNotification())
+            nm.notify(NOTIFICATION_ID, buildStatusNotification(engine.getSnapshot()))
         } catch (_: Exception) {
         }
     }

@@ -1,64 +1,11 @@
-package com.printeragentapp
+package com.printeragentapp.config
 
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import com.printeragentapp.model.PrinterTarget
 import org.json.JSONArray
 import org.json.JSONObject
-
-data class PrinterErrors(
-    val headOpen: Boolean = false,
-    val pause: Boolean = false,
-    val other: Boolean = false,
-    val unreachable: Boolean = false
-) {
-    fun toJson(): JSONObject = JSONObject().apply {
-        put("headOpen", headOpen)
-        put("pause", pause)
-        put("other", other)
-        put("unreachable", unreachable)
-    }
-}
-
-data class PrinterInfo(
-    val ip: String,
-    val serial: String = "",
-    val model: String = "",
-    val type: String = "zpl",
-    val labelLength: Int? = null,
-    val errors: PrinterErrors = PrinterErrors(),
-    val ready: Boolean = false,
-    val status: String = "unpolled"
-) {
-    fun toJson(): JSONObject = JSONObject().apply {
-        put("ip", ip)
-        put("serial", serial)
-        put("model", model)
-        put("type", type)
-        if (labelLength != null) {
-            put("labelLength", labelLength)
-        } else {
-            put("labelLength", JSONObject.NULL)
-        }
-        put("errors", errors.toJson())
-        put("ready", ready)
-        put("status", status)
-    }
-}
-
-data class JobReport(
-    val id: String,
-    val state: String,
-    val detail: String = "",
-    val updatedAt: String = ""
-) {
-    fun toJson(): JSONObject = JSONObject().apply {
-        put("id", id)
-        put("state", state)
-        if (detail.isNotEmpty()) put("detail", detail)
-        if (updatedAt.isNotEmpty()) put("updatedAt", updatedAt)
-    }
-}
 
 data class AgentConfigData(
     var token: String = "",
@@ -67,21 +14,30 @@ data class AgentConfigData(
     var apiUrl: String = AgentConfigStore.DEFAULT_API_URL,
     var printerIp: String = "",
     var zplPrinters: List<String> = emptyList(),
-    var port: String = "41783",
-    var localAddr: String = "127.0.0.1:41783",
+    var port: String = AgentConfigStore.DEFAULT_PORT,
+    var localAddr: String = "127.0.0.1:${AgentConfigStore.DEFAULT_PORT}",
     var clientSerial: String = "",
     var clientModel: String = ""
 ) {
+    fun activePrinters(): List<String> = when {
+        zplPrinters.isNotEmpty() -> ArrayList(zplPrinters)
+        printerIp.isNotEmpty() -> listOf(printerIp)
+        else -> emptyList()
+    }
+
     fun endpoint(subpath: String): String {
         val domain = AgentConfigStore.cleanApiUrl(apiUrl)
-        var sub = subpath.trim().removePrefix("/")
-        sub = sub.removePrefix("api/agent/")
-        sub = sub.removePrefix("api/agent")
-        sub = sub.removePrefix("/")
-        return if (sub.isEmpty()) {
+        val cleanSubpath = subpath
+            .trim()
+            .removePrefix("/")
+            .removePrefix("api/agent/")
+            .removePrefix("api/agent")
+            .removePrefix("/")
+
+        return if (cleanSubpath.isEmpty()) {
             "$domain${AgentConfigStore.AGENT_BASE_PATH}"
         } else {
-            "$domain${AgentConfigStore.AGENT_BASE_PATH}/$sub"
+            "$domain${AgentConfigStore.AGENT_BASE_PATH}/$cleanSubpath"
         }
     }
 
@@ -101,21 +57,42 @@ object AgentConfigStore {
     const val AGENT_VERSION = "1"
     const val AGENT_BASE_PATH = "/api/agent"
     const val DEFAULT_API_URL = "https://dash.quixpos.com"
+    const val DEFAULT_PORT = "41783"
     private const val PREFS_NAME = "ZebraAgentPrefs"
 
     fun cleanApiUrl(raw: String): String {
-        var u = raw.trim().trimEnd('/')
-        if (u.endsWith(AGENT_BASE_PATH)) {
-            u = u.removeSuffix(AGENT_BASE_PATH).trimEnd('/')
+        var url = raw.trim().trimEnd('/')
+        if (url.endsWith(AGENT_BASE_PATH)) {
+            url = url.removeSuffix(AGENT_BASE_PATH).trimEnd('/')
         }
-        if (u.isNotEmpty() && !u.startsWith("http://") && !u.startsWith("https://")) {
-            u = if (u.startsWith("localhost") || u.startsWith("127.0.0.1") || u.startsWith("10.") || u.startsWith("192.168.")) {
-                "http://$u"
-            } else {
-                "https://$u"
-            }
+        if (url.isNotEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
+            val scheme = if (isLocalNetworkHost(url)) "http://" else "https://"
+            url = "$scheme$url"
         }
-        return u
+        return url
+    }
+
+    private fun isLocalNetworkHost(url: String): Boolean {
+        return url.startsWith("localhost") ||
+            url.startsWith("127.0.0.1") ||
+            url.startsWith("10.") ||
+            url.startsWith("192.168.")
+    }
+
+    private fun parsePrinterTargets(rawPrinters: String, validate: Boolean): MutableList<String> {
+        return rawPrinters
+            .split(',', ';', '\n', '\r')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && (!validate || PrinterTarget.isValid(it)) }
+            .toMutableList()
+    }
+
+    private fun resolveClientSerial(context: Context): String {
+        return try {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: "android-agent"
+        } catch (_: Exception) {
+            "android-agent"
+        }
     }
 
     fun load(context: Context): AgentConfigData {
@@ -125,28 +102,16 @@ object AgentConfigStore {
         val token = (prefs.getString("Token", "") ?: "").trim()
         val name = (prefs.getString("Name", "") ?: "").trim()
         val agentId = prefs.getInt("AgentId", 0)
-        val port = (prefs.getString("Port", "41783") ?: "41783").trim().ifEmpty { "41783" }
+        val port = (prefs.getString("Port", DEFAULT_PORT) ?: DEFAULT_PORT).trim().ifEmpty { DEFAULT_PORT }
         val rawPrinters = prefs.getString("ZplPrinters", "") ?: ""
         var printerIp = (prefs.getString("PrinterIp", "") ?: "").trim()
 
-        val zplPrinters = rawPrinters
-            .split(',', ';', '\n', '\r')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && PrinterProtocol.isValidPrinterTarget(it) }
-            .toMutableList()
-
-        if (zplPrinters.isEmpty() && printerIp.isNotEmpty() && PrinterProtocol.isValidPrinterTarget(printerIp)) {
+        val zplPrinters = parsePrinterTargets(rawPrinters, validate = true)
+        if (zplPrinters.isEmpty() && printerIp.isNotEmpty() && PrinterTarget.isValid(printerIp)) {
             zplPrinters.add(printerIp)
         } else if (printerIp.isEmpty() && zplPrinters.isNotEmpty()) {
             printerIp = zplPrinters[0]
         }
-
-        val androidId = try {
-            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: "android-agent"
-        } catch (_: Exception) {
-            "android-agent"
-        }
-        val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
         return AgentConfigData(
             token = token,
@@ -157,8 +122,8 @@ object AgentConfigStore {
             zplPrinters = zplPrinters,
             port = port,
             localAddr = "127.0.0.1:$port",
-            clientSerial = androidId,
-            clientModel = model
+            clientSerial = resolveClientSerial(context),
+            clientModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         )
     }
 
@@ -186,11 +151,7 @@ object AgentConfigStore {
     fun savePrinterIp(context: Context, ip: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val clean = ip.trim()
-        val existing = (prefs.getString("ZplPrinters", "") ?: "")
-            .split(',', ';', '\n', '\r')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toMutableList()
+        val existing = parsePrinterTargets(prefs.getString("ZplPrinters", "") ?: "", validate = false)
         if (clean.isNotEmpty() && !existing.contains(clean)) {
             existing.add(0, clean)
         }

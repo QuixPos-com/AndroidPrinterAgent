@@ -40,7 +40,7 @@
       </activity>
 
       <service
-        android:name=".PrinterForegroundService"
+        android:name=".service.PrinterForegroundService"
         android:enabled="true"
         android:exported="false"
         android:foregroundServiceType="dataSync|connectedDevice" />
