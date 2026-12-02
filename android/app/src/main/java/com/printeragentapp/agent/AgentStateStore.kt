@@ -2,9 +2,13 @@ package com.printeragentapp.agent
 
 import com.printeragentapp.config.AgentConfigData
 import com.printeragentapp.config.AgentConfigStore
+import com.printeragentapp.model.AssignedAgentPrinter
 import com.printeragentapp.model.JobReport
 import com.printeragentapp.model.PairingResult
 import com.printeragentapp.model.PrinterInfo
+import com.printeragentapp.model.PrinterTarget
+import com.printeragentapp.model.ResolvedPrinterTarget
+import com.printeragentapp.model.normalizePrinterType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -26,7 +30,7 @@ internal class AgentStateStore(initialCfg: AgentConfigData) {
     private var lastJob: JobReport? = null
     private var lastFault: String = ""
     private var printerReady: Boolean = false
-    private var lastPrinterInfo: PrinterInfo = PrinterInfo(ip = initialCfg.printerIp)
+    private var lastPrinterInfo: PrinterInfo = PrinterInfo(ip = "")
 
     private val printersInfo = ConcurrentHashMap<String, PrinterInfo>()
 
@@ -104,13 +108,17 @@ internal class AgentStateStore(initialCfg: AgentConfigData) {
     fun markPrintersReconnecting(): PrinterInfo {
         mu.lock()
         return try {
-            val existingPrimary = printersInfo[cfg.printerIp]
+            val activeTargets = cfg.activePrinters()
+            printersInfo.keys.retainAll(activeTargets.toSet())
+            val primaryTarget = activeTargets.firstOrNull().orEmpty()
+            val existingPrimary = printersInfo[primaryTarget]
             lastPrinterInfo = PrinterInfo(
-                ip = cfg.printerIp,
+                ip = primaryTarget,
                 model = existingPrimary?.model ?: "",
                 serial = existingPrimary?.serial ?: "",
                 type = existingPrimary?.type?.ifEmpty { "zpl" } ?: "zpl",
-                status = "connecting"
+                status = "connecting",
+                agentPrinterId = existingPrimary?.agentPrinterId ?: 0
             )
             printerReady = false
             lastFault = ""
@@ -187,22 +195,186 @@ internal class AgentStateStore(initialCfg: AgentConfigData) {
         return try { lastPrinterInfo } finally { mu.unlock() }
     }
 
-    fun updatePrimaryPrinterInfo(info: PrinterInfo) {
+    fun updatePrimaryPrinterInfo(info: PrinterInfo): PrinterInfo {
         mu.lock()
-        lastPrinterInfo = info
-        printerReady = info.ready
-        printersInfo[info.ip] = info
-        mu.unlock()
+        return try {
+            val merged = mergePreservedPrinterId(info.ip, info)
+            lastPrinterInfo = merged
+            printerReady = merged.ready
+            printersInfo[merged.ip] = merged
+            merged
+        } finally {
+            mu.unlock()
+        }
     }
 
     fun updateSecondaryPrinterInfo(ip: String, info: PrinterInfo): Boolean {
-        val prev = printersInfo.put(ip, info)
-        return prev == null || prev != info
+        mu.lock()
+        return try {
+            val merged = mergePreservedPrinterId(ip, info)
+            val prev = printersInfo.put(ip, merged)
+            prev == null || prev != merged
+        } finally {
+            mu.unlock()
+        }
+    }
+
+    fun applyAssignedPrinterIds(assigned: List<AssignedAgentPrinter>) {
+        if (assigned.isEmpty()) return
+        mu.lock()
+        try {
+            val activeTargets = cfg.activePrinters()
+            for (target in activeTargets) {
+                val info = printersInfo[target] ?: continue
+                val infoType = normalizePrinterType(info.type).ifEmpty { "zpl" }
+                val matched = assigned.firstOrNull { candidate ->
+                    info.serial.isNotBlank() &&
+                        candidate.serial.isNotBlank() &&
+                        info.serial.equals(candidate.serial, ignoreCase = true) &&
+                        (candidate.type.isEmpty() || candidate.type == infoType)
+                } ?: assigned.firstOrNull { candidate ->
+                    info.serial.isBlank() &&
+                        candidate.serial.isBlank() &&
+                        info.model.isNotBlank() &&
+                        info.model.equals(candidate.model, ignoreCase = true) &&
+                        (candidate.type.isEmpty() || candidate.type == infoType)
+                } ?: continue
+
+                if (info.agentPrinterId != matched.agentPrinterId) {
+                    val updated = info.copy(agentPrinterId = matched.agentPrinterId)
+                    printersInfo[target] = updated
+                    if (lastPrinterInfo.ip == target) {
+                        lastPrinterInfo = updated
+                    }
+                }
+            }
+        } finally {
+            mu.unlock()
+        }
+    }
+
+    fun unpolledActivePrinters(): List<String> {
+        mu.lock()
+        return try {
+            cfg.activePrinters().filter { target ->
+                val info = printersInfo[target]
+                info == null || !info.isPolled
+            }
+        } finally {
+            mu.unlock()
+        }
+    }
+
+    fun resolvePrinterTarget(
+        explicitTarget: String = "",
+        agentPrinterId: Int = 0,
+        serial: String = "",
+        model: String = "",
+        expectedType: String = "",
+        isBackendJob: Boolean = false
+    ): ResolvedPrinterTarget? {
+        mu.lock()
+        return try {
+            val activeTargets = cfg.activePrinters()
+            val normType = normalizePrinterType(expectedType)
+            val entries = activeTargets.map { target ->
+                ResolvedPrinterTarget(target = target, info = printersInfo[target])
+            }
+
+            if (explicitTarget.isNotBlank()) {
+                val cleanTarget = explicitTarget.trim()
+                entries.firstOrNull { it.target.equals(cleanTarget, ignoreCase = true) }?.let { return it }
+                if (PrinterTarget.isValid(cleanTarget)) {
+                    return ResolvedPrinterTarget(target = cleanTarget, info = printersInfo[cleanTarget])
+                }
+            }
+
+            if (agentPrinterId > 0) {
+                entries.firstOrNull { it.info?.agentPrinterId == agentPrinterId }?.let { return it }
+            }
+
+            if (serial.isNotBlank()) {
+                val bySerialAndType = entries.firstOrNull { entry ->
+                    val info = entry.info ?: return@firstOrNull false
+                    info.serial.equals(serial, ignoreCase = true) &&
+                        (normType.isEmpty() || normalizePrinterType(info.type) == normType)
+                }
+                if (bySerialAndType != null) return bySerialAndType
+
+                val bySerialOnly = entries.firstOrNull { entry ->
+                    entry.info?.serial?.equals(serial, ignoreCase = true) == true
+                }
+                if (bySerialOnly != null) return bySerialOnly
+
+                // Job explicitly named a serial that does not match any polled printer
+                return null
+            }
+
+            if (model.isNotBlank()) {
+                val byModel = entries.firstOrNull { entry ->
+                    val info = entry.info ?: return@firstOrNull false
+                    info.model.equals(model, ignoreCase = true) &&
+                        (normType.isEmpty() || normalizePrinterType(info.type) == normType)
+                }
+                if (byModel != null) return byModel
+                if (isBackendJob) return null
+            }
+
+            if (isBackendJob) {
+                if (normType.isEmpty() || entries.isEmpty()) return null
+                val allPolled = entries.all { it.info?.isPolled == true }
+                if (!allPolled) return null
+                val matchingType = entries.filter {
+                    normalizePrinterType(it.info?.type).ifEmpty { "zpl" } == normType
+                }
+                return if (matchingType.size == 1) matchingType.single() else null
+            }
+
+            // Direct/local job without explicit target/serial/model
+            if (normType.isNotEmpty()) {
+                entries.firstOrNull { entry ->
+                    val info = entry.info
+                    info != null && info.isPolled &&
+                        normalizePrinterType(info.type).ifEmpty { "zpl" } == normType
+                }?.let { return it }
+
+                entries.firstOrNull { entry ->
+                    val info = entry.info
+                    info == null || !info.isPolled
+                }?.let { return it }
+
+                return null
+            }
+
+            entries.firstOrNull()
+        } finally {
+            mu.unlock()
+        }
+    }
+
+    private fun mergePreservedPrinterId(ip: String, incoming: PrinterInfo): PrinterInfo {
+        if (incoming.agentPrinterId > 0) return incoming
+        val existing = printersInfo[ip] ?: return incoming
+        if (existing.agentPrinterId <= 0) return incoming
+        val sameSerial = incoming.serial.isEmpty() ||
+            existing.serial.isEmpty() ||
+            existing.serial.equals(incoming.serial, ignoreCase = true)
+        val sameType = normalizePrinterType(existing.type) == normalizePrinterType(incoming.type)
+        return if (sameSerial && sameType) {
+            incoming.copy(agentPrinterId = existing.agentPrinterId)
+        } else {
+            incoming
+        }
     }
 
     fun putDiscoveredPrinters(discovered: Collection<PrinterInfo>) {
-        for (printer in discovered) {
-            printersInfo[printer.ip] = printer
+        mu.lock()
+        try {
+            for (printer in discovered) {
+                printersInfo[printer.ip] = mergePreservedPrinterId(printer.ip, printer)
+            }
+        } finally {
+            mu.unlock()
         }
     }
 

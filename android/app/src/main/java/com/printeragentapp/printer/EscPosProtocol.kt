@@ -6,6 +6,8 @@ import com.printeragentapp.model.PrinterTarget
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 data class EscPosQueryResult(
     val info: PrinterInfo?,
@@ -22,6 +24,42 @@ object EscPosProtocol {
     )
 
     private val KNOWN_MAKERS = setOf("EPSON", "STAR", "CITIZEN")
+    private val BASE64_REGEX = Regex("^[A-Za-z0-9+/]+={0,2}$")
+
+    /**
+     * Decodes an ESC/POS job payload into raw bytes for transmission over TCP 9100.
+     * Backend `/api/escposjob` stores canonical base64 so binary bytes (0x00, cuts, QR, raster,
+     * drawer kicks, codepages) survive JSON transport intact; raw ESC/POS strings containing
+     * ESC (0x1B) or GS (0x1D) control bytes are also supported for direct/local jobs.
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    fun decodePayload(raw: String): ByteArray {
+        if (raw.isEmpty()) return ByteArray(0)
+        if (raw.indexOf('\u001b') >= 0 || raw.indexOf('\u001d') >= 0) {
+            return raw.toByteArray(Charsets.UTF_8)
+        }
+        val cleaned = raw.filterNot { it.isWhitespace() }
+        if (cleaned.isNotEmpty() && cleaned.length % 4 == 0 && BASE64_REGEX.matches(cleaned)) {
+            try {
+                val decoded = Base64.decode(cleaned)
+                if (decoded.isNotEmpty()) return decoded
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        return raw.toByteArray(Charsets.UTF_8)
+    }
+
+    fun sendRaw(host: String, port: Int, payload: ByteArray) {
+        Socket().use { socket ->
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(host, port), 4000)
+            socket.soTimeout = 10_000
+            socket.getOutputStream().apply {
+                write(payload)
+                flush()
+            }
+        }
+    }
 
     fun queryInternal(
         target: String,

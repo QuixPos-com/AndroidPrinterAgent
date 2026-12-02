@@ -9,10 +9,12 @@ import com.printeragentapp.backend.BackendApiClient
 import com.printeragentapp.backend.SseStreamManager
 import com.printeragentapp.config.AgentConfigData
 import com.printeragentapp.config.AgentConfigStore
+import com.printeragentapp.model.AssignedAgentPrinter
 import com.printeragentapp.model.JobReport
 import com.printeragentapp.model.PrintJob
 import com.printeragentapp.model.PrinterInfo
 import com.printeragentapp.model.PrinterTarget
+import com.printeragentapp.model.ResolvedPrinterTarget
 import com.printeragentapp.monitor.LocalMonitorServer
 import com.printeragentapp.printer.PrinterManager
 import com.printeragentapp.printer.ble.BlePrinterClient
@@ -206,7 +208,7 @@ class AgentEngine private constructor(internal val appContext: Context) {
         BlePrinterClient.disconnect()
         val infoSnap = stateStore.markPrintersReconnecting()
         broadcastEvent("printer", infoSnap.toJson())
-        printerPoller.wake()
+        printerPoller.onPrintersReconnected()
     }
 
     // --- Pairing & Backend State ---
@@ -285,8 +287,24 @@ class AgentEngine private constructor(internal val appContext: Context) {
 
     fun enqueueJob(job: PrintJob) = jobWorker.enqueueJob(job)
 
-    internal fun handleJobCreated(jobId: Int, agentPrinterId: Int, data: String) {
-        jobWorker.handleJobCreated(jobId, agentPrinterId, data)
+    internal fun handleJobCreated(
+        jobId: Int,
+        agentPrinterId: Int,
+        jobType: String = "",
+        printerType: String = "",
+        printerModel: String = "",
+        printerSerial: String = "",
+        data: String = ""
+    ) {
+        jobWorker.handleJobCreated(
+            jobId = jobId,
+            agentPrinterId = agentPrinterId,
+            jobType = jobType,
+            printerType = printerType,
+            printerModel = printerModel,
+            printerSerial = printerSerial,
+            inlineData = data
+        )
     }
 
     internal fun cancelJob(jobId: Int) = jobWorker.cancelJob(jobId)
@@ -297,13 +315,57 @@ class AgentEngine private constructor(internal val appContext: Context) {
 
     internal fun getPrimaryPrinterInfo(): PrinterInfo = stateStore.getPrimaryPrinterInfo()
 
-    internal fun updatePrimaryPrinterInfo(info: PrinterInfo) = stateStore.updatePrimaryPrinterInfo(info)
+    internal fun updatePrimaryPrinterInfo(info: PrinterInfo): PrinterInfo = stateStore.updatePrimaryPrinterInfo(info)
 
     internal fun updateSecondaryPrinterInfo(ip: String, info: PrinterInfo): Boolean {
         return stateStore.updateSecondaryPrinterInfo(ip, info)
     }
 
+    internal fun applyAssignedPrinterIds(assigned: List<AssignedAgentPrinter>) {
+        stateStore.applyAssignedPrinterIds(assigned)
+    }
+
     internal fun getPrinterInfo(ip: String): PrinterInfo? = stateStore.getPrinterInfo(ip)
+
+    internal fun resolveTargetForJob(
+        explicitTarget: String = "",
+        agentPrinterId: Int = 0,
+        serial: String = "",
+        model: String = "",
+        expectedType: String = "",
+        isBackendJob: Boolean = false
+    ): ResolvedPrinterTarget? {
+        stateStore.resolvePrinterTarget(
+            explicitTarget = explicitTarget,
+            agentPrinterId = agentPrinterId,
+            serial = serial,
+            model = model,
+            expectedType = expectedType,
+            isBackendJob = isBackendJob
+        )?.let { return it }
+
+        val unpolled = stateStore.unpolledActivePrinters()
+        if (unpolled.isEmpty()) return null
+
+        val allActive = getPrinters()
+        for (target in unpolled) {
+            val queried = PrinterManager.queryPrinterInfoForRouting(target)
+            if (allActive.firstOrNull() == target) {
+                stateStore.updatePrimaryPrinterInfo(queried)
+            } else {
+                stateStore.updateSecondaryPrinterInfo(target, queried)
+            }
+        }
+
+        return stateStore.resolvePrinterTarget(
+            explicitTarget = explicitTarget,
+            agentPrinterId = agentPrinterId,
+            serial = serial,
+            model = model,
+            expectedType = expectedType,
+            isBackendJob = isBackendJob
+        )
+    }
 
     internal fun setLastFault(fault: String) = stateStore.setLastFault(fault)
 

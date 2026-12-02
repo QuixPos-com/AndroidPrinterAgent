@@ -3,12 +3,27 @@ package com.printeragentapp.model
 import org.json.JSONObject
 import java.util.concurrent.CompletableFuture
 
+data class BackendJobDetail(
+    val id: Int,
+    val agentPrinterId: Int = 0,
+    val type: String = "",
+    val printerType: String = "",
+    val printerModel: String = "",
+    val printerSerial: String = "",
+    val data: String = ""
+)
+
 data class PrintJob(
     val id: String,
     val backendJobId: Int = 0,
     val agentPrinterId: Int = 0,
+    val target: String = "",
+    val type: String = "",
+    val printerType: String = "",
+    val printerModel: String = "",
+    val printerSerial: String = "",
     val zpl: String = "",
-    val payloadFuture: CompletableFuture<String>? = null
+    val payloadFuture: CompletableFuture<BackendJobDetail>? = null
 ) {
     val isBackendJob: Boolean
         get() = backendJobId > 0
@@ -35,6 +50,7 @@ data class SseEvent(
 )
 
 data class CancelCommand(
+    val agentPrinterId: Int = 0,
     val model: String = "",
     val serial: String = "",
     val type: String = ""
@@ -54,8 +70,14 @@ data class PairingResult(
     }
 }
 
-data class PendingBackendJob(
-    val id: Int,
+data class AssignedAgentPrinter(
     val agentPrinterId: Int,
-    val data: String
+    val type: String = "",
+    val model: String = "",
+    val serial: String = ""
+)
+
+data class ResolvedPrinterTarget(
+    val target: String,
+    val info: PrinterInfo? = null
 )

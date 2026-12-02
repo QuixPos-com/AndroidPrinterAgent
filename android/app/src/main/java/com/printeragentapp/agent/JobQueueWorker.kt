@@ -1,7 +1,10 @@
 package com.printeragentapp.agent
 
 import com.printeragentapp.backend.BackendApiClient
+import com.printeragentapp.model.BackendJobDetail
 import com.printeragentapp.model.PrintJob
+import com.printeragentapp.model.normalizePrinterType
+import com.printeragentapp.printer.EscPosProtocol
 import com.printeragentapp.printer.PrinterManager
 import com.printeragentapp.printer.ble.BlePrinterClient
 import org.json.JSONObject
@@ -53,7 +56,15 @@ internal class JobQueueWorker(
         }
     }
 
-    fun handleJobCreated(jobId: Int, agentPrinterId: Int, inlineData: String) {
+    fun handleJobCreated(
+        jobId: Int,
+        agentPrinterId: Int,
+        jobType: String = "",
+        printerType: String = "",
+        printerModel: String = "",
+        printerSerial: String = "",
+        inlineData: String = ""
+    ) {
         if (jobId <= 0) return
         if (activeJobs.containsKey(jobId) || completedJobs.containsKey(jobId)) return
         if (cancelledJobs.containsKey(jobId)) {
@@ -67,7 +78,7 @@ internal class JobQueueWorker(
 
         val prefetchFuture = if (inlineData.isEmpty()) {
             CompletableFuture.supplyAsync(
-                { apiClient.fetchJobPayload(engine.getConfigSnapshot(), jobId) },
+                { apiClient.fetchBackendJob(engine.getConfigSnapshot(), jobId) },
                 prefetchExecutor
             )
         } else null
@@ -76,6 +87,10 @@ internal class JobQueueWorker(
             id = jobId.toString(),
             backendJobId = jobId,
             agentPrinterId = agentPrinterId,
+            type = normalizePrinterType(jobType),
+            printerType = normalizePrinterType(printerType),
+            printerModel = printerModel,
+            printerSerial = printerSerial,
             zpl = inlineData,
             payloadFuture = prefetchFuture
         )
@@ -105,6 +120,10 @@ internal class JobQueueWorker(
                     handleJobCreated(
                         jobId = job.id,
                         agentPrinterId = job.agentPrinterId,
+                        jobType = job.type,
+                        printerType = job.printerType,
+                        printerModel = job.printerModel,
+                        printerSerial = job.printerSerial,
                         inlineData = job.data
                     )
                 }
@@ -140,13 +159,24 @@ internal class JobQueueWorker(
     }
 
     private fun runDirectJob(job: PrintJob) {
-        val target = engine.getPrinters().firstOrNull().orEmpty()
-        if (target.isEmpty()) {
-            engine.reportJobState(job.id, "error", "no printer IP configured")
+        val effectiveType = normalizePrinterType(job.type)
+            .ifEmpty { normalizePrinterType(job.printerType) }
+            .ifEmpty { "zpl" }
+
+        val resolved = engine.resolveTargetForJob(
+            explicitTarget = job.target,
+            agentPrinterId = job.agentPrinterId,
+            serial = job.printerSerial,
+            model = job.printerModel,
+            expectedType = effectiveType,
+            isBackendJob = false
+        )
+        if (resolved == null || resolved.target.isEmpty()) {
+            engine.reportJobState(job.id, "error", "no matching $effectiveType printer configured")
             return
         }
 
-        if (!transmitZpl(job.id, target, job.zpl)) return
+        if (!transmitPayload(job.id, resolved.target, effectiveType, job.zpl)) return
         engine.reportJobState(job.id, "sent", "")
 
         try {
@@ -167,7 +197,7 @@ internal class JobQueueWorker(
 
         BlePrinterClient.abortActiveQuery()
 
-        val zpl = resolveBackendPayload(job) ?: run {
+        val detail = resolveBackendJobDetail(job) ?: run {
             finishJob(jobId)
             return
         }
@@ -178,11 +208,44 @@ internal class JobQueueWorker(
             return
         }
 
-        val target = engine.getPrinters().firstOrNull().orEmpty()
-        if (target.isEmpty()) {
-            engine.logf("Failed to execute job $jobId: no printer IP configured")
+        val effectiveType = normalizePrinterType(detail.type)
+            .ifEmpty { normalizePrinterType(detail.printerType) }
+            .ifEmpty { "zpl" }
+
+        val resolved = engine.resolveTargetForJob(
+            explicitTarget = job.target,
+            agentPrinterId = detail.agentPrinterId,
+            serial = detail.printerSerial,
+            model = detail.printerModel,
+            expectedType = effectiveType,
+            isBackendJob = true
+        )
+        if (resolved == null || resolved.target.isEmpty()) {
+            val reason = "target printer not found " +
+                "(agentprinterId=${detail.agentPrinterId}, serial=\"${detail.printerSerial}\", " +
+                "model=\"${detail.printerModel}\", type=\"$effectiveType\")"
+            engine.logf("Failed to execute job $jobId: $reason")
             jobStatusExecutor.execute { apiClient.patchJobFailed(engine.getConfigSnapshot(), jobId) }
-            engine.reportJobState(job.id, "error", "no printer IP configured")
+            engine.reportJobState(job.id, "error", reason)
+            finishJob(jobId)
+            return
+        }
+
+        val targetInfo = resolved.info?.takeIf { it.isPolled }
+            ?: PrinterManager.queryPrinterInfoForRouting(resolved.target).also { queried ->
+                if (engine.getPrinters().firstOrNull() == resolved.target) {
+                    engine.updatePrimaryPrinterInfo(queried)
+                } else {
+                    engine.updateSecondaryPrinterInfo(resolved.target, queried)
+                }
+            }
+
+        val actualPrinterType = normalizePrinterType(targetInfo.type).ifEmpty { "zpl" }
+        if (targetInfo.isPolled && !targetInfo.errors.unreachable && actualPrinterType != effectiveType) {
+            val mismatch = "job type \"$effectiveType\" does not match printer ${resolved.target} type \"$actualPrinterType\""
+            engine.logf("Failed to execute job $jobId: $mismatch")
+            jobStatusExecutor.execute { apiClient.patchJobFailed(engine.getConfigSnapshot(), jobId) }
+            engine.reportJobState(job.id, "error", mismatch)
             finishJob(jobId)
             return
         }
@@ -190,7 +253,7 @@ internal class JobQueueWorker(
         jobStatusExecutor.execute { apiClient.markJobProcessing(engine.getConfigSnapshot(), jobId) }
         engine.reportJobState(job.id, "processing", "")
 
-        if (!transmitZpl(job.id, target, zpl)) {
+        if (!transmitPayload(job.id, resolved.target, effectiveType, detail.data)) {
             jobStatusExecutor.execute { apiClient.patchJobFailed(engine.getConfigSnapshot(), jobId) }
             finishJob(jobId)
             return
@@ -198,24 +261,40 @@ internal class JobQueueWorker(
 
         jobStatusExecutor.execute { apiClient.markJobCompleted(engine.getConfigSnapshot(), jobId) }
         engine.reportJobState(job.id, "completed", "")
-        engine.logf("Job $jobId successfully completed.")
+        engine.logf("Job $jobId successfully completed on printer ${resolved.target} ($effectiveType).")
         finishJob(jobId)
     }
 
-    private fun resolveBackendPayload(job: PrintJob): String? {
-        if (job.zpl.isNotEmpty()) return job.zpl
+    private fun resolveBackendJobDetail(job: PrintJob): BackendJobDetail? {
         val jobId = job.backendJobId
+        if (job.zpl.isNotEmpty()) {
+            return BackendJobDetail(
+                id = jobId,
+                agentPrinterId = job.agentPrinterId,
+                type = job.type,
+                printerType = job.printerType,
+                printerModel = job.printerModel,
+                printerSerial = job.printerSerial,
+                data = job.zpl
+            )
+        }
         return try {
-            val prefetched = job.payloadFuture
-            if (prefetched != null) {
+            val fetched = if (job.payloadFuture != null) {
                 try {
-                    prefetched.get(10, TimeUnit.SECONDS)
+                    job.payloadFuture.get(10, TimeUnit.SECONDS)
                 } catch (e: Exception) {
                     throw (e.cause ?: e)
                 }
             } else {
-                apiClient.fetchJobPayload(engine.getConfigSnapshot(), jobId)
+                apiClient.fetchBackendJob(engine.getConfigSnapshot(), jobId)
             }
+            fetched.copy(
+                agentPrinterId = if (fetched.agentPrinterId > 0) fetched.agentPrinterId else job.agentPrinterId,
+                type = fetched.type.ifEmpty { job.type },
+                printerType = fetched.printerType.ifEmpty { job.printerType },
+                printerModel = fetched.printerModel.ifEmpty { job.printerModel },
+                printerSerial = fetched.printerSerial.ifEmpty { job.printerSerial }
+            )
         } catch (e: Throwable) {
             engine.logf("Failed to fetch payload for job $jobId: ${e.message}")
             jobStatusExecutor.execute { apiClient.patchJobFailed(engine.getConfigSnapshot(), jobId) }
@@ -224,17 +303,33 @@ internal class JobQueueWorker(
         }
     }
 
-    private fun transmitZpl(jobLabel: String, target: String, zpl: String): Boolean {
-        engine.logf("Writing print job $jobLabel (${zpl.length} bytes) to printer $target...")
+    private fun transmitPayload(jobLabel: String, target: String, effectiveType: String, payload: String): Boolean {
         val startTime = System.currentTimeMillis()
         return try {
-            PrinterManager.sendZpl(target, zpl)
+            when (effectiveType) {
+                "escpos" -> {
+                    val bytes = EscPosProtocol.decodePayload(payload)
+                    if (bytes.isEmpty()) {
+                        throw IllegalArgumentException("empty ESC/POS payload")
+                    }
+                    engine.logf("Writing ESC/POS job $jobLabel (${bytes.size} bytes) to printer $target...")
+                    PrinterManager.sendEscPos(target, bytes)
+                }
+                "zpl" -> {
+                    if (payload.isEmpty()) {
+                        throw IllegalArgumentException("empty ZPL payload")
+                    }
+                    engine.logf("Writing ZPL job $jobLabel (${payload.length} chars) to printer $target...")
+                    PrinterManager.sendZpl(target, payload)
+                }
+                else -> throw IllegalArgumentException("unsupported printerjob type \"$effectiveType\"")
+            }
             val elapsed = System.currentTimeMillis() - startTime
-            engine.logf("Time spent sending job $jobLabel to printer $target: ${elapsed}ms")
+            engine.logf("Time spent sending job $jobLabel ($effectiveType) to printer $target: ${elapsed}ms")
             true
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - startTime
-            engine.logf("Failed to send job $jobLabel to printer $target after ${elapsed}ms: ${e.message}")
+            engine.logf("Failed to send job $jobLabel ($effectiveType) to printer $target after ${elapsed}ms: ${e.message}")
             engine.reportJobState(jobLabel, "error", "send failed: ${e.message}")
             false
         }

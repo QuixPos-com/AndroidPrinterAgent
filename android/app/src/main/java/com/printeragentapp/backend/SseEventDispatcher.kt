@@ -4,6 +4,7 @@ import com.printeragentapp.agent.AgentEngine
 import com.printeragentapp.model.CancelCommand
 import com.printeragentapp.model.PrintJob
 import com.printeragentapp.model.SseEvent
+import com.printeragentapp.model.normalizePrinterType
 import com.printeragentapp.printer.PrinterManager
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -43,10 +44,13 @@ internal class SseEventDispatcher(private val engine: AgentEngine) {
     }
 
     private fun handleJobAction(jobJson: JSONObject) {
-        val action = jobJson.optString("action", "")
+        val action = jobJson.optCleanString("action")
         val jobId = jobJson.optInt("jobId", 0)
         val agentPrinterId = jobJson.optInt("agentprinterId", 0)
-        val jobType = jobJson.optString("type", "")
+        val jobType = normalizePrinterType(jobJson.optCleanString("type"))
+        val printerType = normalizePrinterType(jobJson.optCleanString("printerType"))
+        val printerModel = jobJson.optCleanString("printerModel")
+        val printerSerial = jobJson.optCleanString("printerSerial")
 
         when {
             action.equals("cancelled", ignoreCase = true) -> {
@@ -54,9 +58,20 @@ internal class SseEventDispatcher(private val engine: AgentEngine) {
                 engine.cancelJob(jobId)
             }
             action.equals("created", ignoreCase = true) -> {
-                val inlineData = jobJson.optString("data", "").ifEmpty { jobJson.optString("zpl", "") }
-                engine.logf("Backend SSE event: job created (jobId=$jobId agentprinterId=$agentPrinterId type=\"$jobType\")")
-                engine.handleJobCreated(jobId, agentPrinterId, inlineData)
+                val inlineData = jobJson.optRawPayload("data").ifEmpty { jobJson.optRawPayload("zpl") }
+                engine.logf(
+                    "Backend SSE event: job created (jobId=$jobId agentprinterId=$agentPrinterId " +
+                        "type=\"$jobType\" serial=\"$printerSerial\" model=\"$printerModel\")"
+                )
+                engine.handleJobCreated(
+                    jobId = jobId,
+                    agentPrinterId = agentPrinterId,
+                    jobType = jobType,
+                    printerType = printerType,
+                    printerModel = printerModel,
+                    printerSerial = printerSerial,
+                    data = inlineData
+                )
             }
         }
     }
@@ -98,16 +113,17 @@ internal class SseEventDispatcher(private val engine: AgentEngine) {
     private fun tryParseCancelJson(payload: String): CancelCommand? {
         return try {
             val obj = JSONObject(payload)
-            val model = obj.optString("model")
-                .ifEmpty { obj.optString("clientmodel") }
-                .ifEmpty { obj.optString("printerModel") }
-            val serial = obj.optString("serial")
-                .ifEmpty { obj.optString("clientserial") }
-                .ifEmpty { obj.optString("printerSerial") }
-            val type = obj.optString("type")
-                .ifEmpty { obj.optString("clienttype") }
-                .ifEmpty { obj.optString("printerType") }
-            CancelCommand(model = model, serial = serial, type = type)
+            val agentPrinterId = obj.optInt("agentprinterId", obj.optInt("agentPrinterId", 0))
+            val model = obj.optCleanString("model")
+                .ifEmpty { obj.optCleanString("clientmodel") }
+                .ifEmpty { obj.optCleanString("printerModel") }
+            val serial = obj.optCleanString("serial")
+                .ifEmpty { obj.optCleanString("clientserial") }
+                .ifEmpty { obj.optCleanString("printerSerial") }
+            val type = obj.optCleanString("type")
+                .ifEmpty { obj.optCleanString("clienttype") }
+                .ifEmpty { obj.optCleanString("printerType") }
+            CancelCommand(agentPrinterId = agentPrinterId, model = model, serial = serial, type = type)
         } catch (_: Exception) {
             null
         }
@@ -143,33 +159,32 @@ internal class SseEventDispatcher(private val engine: AgentEngine) {
     }
 
     private fun executeCancel(cmd: CancelCommand) {
-        val target = engine.getPrinters().firstOrNull().orEmpty()
-        if (target.isEmpty()) {
-            engine.logf("Cancel ignored: no printer IP configured")
+        val normRequestedType = normalizePrinterType(cmd.type)
+        if (normRequestedType.isNotEmpty() && normRequestedType != "zpl") {
+            engine.logf("Cancel (~JP) skipped for non-ZPL printer type \"${cmd.type}\"")
             return
         }
 
-        val primaryInfo = engine.getPrimaryPrinterInfo()
-        var currentModel = primaryInfo.model
-        var currentSerial = primaryInfo.serial
-
-        if (currentModel.isEmpty() && currentSerial.isEmpty()) {
-            val info = PrinterManager.queryPrinterInfo(target)
-            engine.updatePrimaryPrinterInfo(info)
-            currentModel = info.model
-            currentSerial = info.serial
-        }
-
-        if (cmd.type.isNotEmpty() && !cmd.type.equals("zpl", ignoreCase = true)) {
-            engine.logf("Cancel ignored: type mismatch (event requested \"${cmd.type}\", printer has \"zpl\")")
+        val hasSelector = cmd.agentPrinterId > 0 || cmd.serial.isNotEmpty() || cmd.model.isNotEmpty()
+        val resolved = engine.resolveTargetForJob(
+            agentPrinterId = cmd.agentPrinterId,
+            serial = cmd.serial,
+            model = cmd.model,
+            expectedType = "zpl",
+            isBackendJob = hasSelector
+        )
+        if (resolved == null || resolved.target.isEmpty()) {
+            engine.logf(
+                "Cancel ignored: no matching ZPL printer found " +
+                    "(agentprinterId=${cmd.agentPrinterId} serial=\"${cmd.serial}\" model=\"${cmd.model}\")"
+            )
             return
         }
-        if (cmd.serial.isNotEmpty() && currentSerial.isNotEmpty() && !cmd.serial.equals(currentSerial, ignoreCase = true)) {
-            engine.logf("Cancel ignored: serial mismatch (event requested \"${cmd.serial}\", printer has \"$currentSerial\")")
-            return
-        }
-        if (cmd.model.isNotEmpty() && currentModel.isNotEmpty() && !cmd.model.equals(currentModel, ignoreCase = true)) {
-            engine.logf("Cancel ignored: model mismatch (event requested \"${cmd.model}\", printer has \"$currentModel\")")
+
+        val target = resolved.target
+        val targetInfo = resolved.info
+        if (targetInfo != null && targetInfo.isPolled && normalizePrinterType(targetInfo.type).ifEmpty { "zpl" } != "zpl") {
+            engine.logf("Cancel ignored: target printer $target is \"${targetInfo.type}\", not ZPL")
             return
         }
 
@@ -182,8 +197,8 @@ internal class SseEventDispatcher(private val engine: AgentEngine) {
             engine.broadcastEvent(
                 "cancel",
                 JSONObject().apply {
-                    put("model", cmd.model)
-                    put("serial", cmd.serial)
+                    put("model", cmd.model.ifEmpty { targetInfo?.model.orEmpty() })
+                    put("serial", cmd.serial.ifEmpty { targetInfo?.serial.orEmpty() })
                     put("type", "zpl")
                     put("status", "cancelled")
                 }
@@ -191,5 +206,13 @@ internal class SseEventDispatcher(private val engine: AgentEngine) {
         } catch (e: Exception) {
             engine.logf("Failed to send ~JP to printer $target: ${e.message}")
         }
+    }
+
+    private fun JSONObject.optCleanString(key: String): String {
+        return if (isNull(key)) "" else optString(key, "").trim()
+    }
+
+    private fun JSONObject.optRawPayload(key: String): String {
+        return if (isNull(key)) "" else optString(key, "")
     }
 }

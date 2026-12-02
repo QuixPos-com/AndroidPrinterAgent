@@ -183,13 +183,49 @@ class LocalMonitorServer(
 
     private fun handlePrint(req: LocalHttpRequest, out: OutputStream) {
         try {
-            val zpl = JSONObject(req.body).optString("zpl", "")
-            if (zpl.isEmpty()) {
-                LocalHttpCodec.writeJsonResponse(out, 400, JSONObject().put("error", "missing zpl").toString())
+            val bodyJson = JSONObject(req.body)
+            val rawZpl = if (bodyJson.isNull("zpl")) "" else bodyJson.optString("zpl", "")
+            val rawEscPos = when {
+                !bodyJson.isNull("escpos") && bodyJson.optString("escpos", "").isNotEmpty() -> bodyJson.optString("escpos", "")
+                !bodyJson.isNull("base64") && bodyJson.optString("base64", "").isNotEmpty() -> bodyJson.optString("base64", "")
+                else -> ""
+            }
+            val rawData = if (bodyJson.isNull("data")) "" else bodyJson.optString("data", "")
+            val payload = when {
+                rawZpl.isNotEmpty() -> rawZpl
+                rawEscPos.isNotEmpty() -> rawEscPos
+                else -> rawData
+            }
+            if (payload.isEmpty()) {
+                LocalHttpCodec.writeJsonResponse(out, 400, JSONObject().put("error", "missing print payload").toString())
                 return
             }
+            val requestedType = when {
+                !bodyJson.isNull("type") && bodyJson.optString("type", "").isNotBlank() -> bodyJson.optString("type", "")
+                rawEscPos.isNotEmpty() -> "escpos"
+                else -> "zpl"
+            }
+            val target = if (bodyJson.isNull("target")) {
+                if (bodyJson.isNull("ip")) "" else bodyJson.optString("ip", "")
+            } else {
+                bodyJson.optString("target", "")
+            }
+            val agentPrinterId = bodyJson.optInt("agentprinterId", 0)
+            val serial = if (bodyJson.isNull("serial")) "" else bodyJson.optString("serial", "")
+            val model = if (bodyJson.isNull("model")) "" else bodyJson.optString("model", "")
+
             val jobId = "test-${System.currentTimeMillis() / 1000}"
-            engine.enqueueJob(PrintJob(id = jobId, zpl = zpl))
+            engine.enqueueJob(
+                PrintJob(
+                    id = jobId,
+                    agentPrinterId = agentPrinterId,
+                    target = target,
+                    type = requestedType,
+                    printerSerial = serial,
+                    printerModel = model,
+                    zpl = payload
+                )
+            )
             val resp = JSONObject().put("success", true).put("jobId", jobId).toString()
             LocalHttpCodec.writeJsonResponse(out, 200, resp)
         } catch (e: Exception) {

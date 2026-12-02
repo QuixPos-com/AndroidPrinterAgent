@@ -99,6 +99,20 @@ object PrinterManager {
         }
     }
 
+    /**
+     * Queries an unpolled printer's identity on demand during job target resolution,
+     * even when the job worker has already marked printing active.
+     */
+    fun queryPrinterInfoForRouting(target: String): PrinterInfo {
+        BlePrinterClient.abortActiveQuery()
+        printerLock.lock()
+        return try {
+            queryPrinterInfoLocked(target)
+        } finally {
+            printerLock.unlock()
+        }
+    }
+
     fun queryStatus(target: String): HostStatus {
         if (isPrintBusy()) {
             return HostStatus(printingFormat = true)
@@ -127,6 +141,22 @@ object PrinterManager {
                 val (host, port) = PrinterTarget.parseHostPort(target)
                 ZplTcpClient.sendRaw(host, port, zpl)
             }
+        } finally {
+            urgentPrintCount.decrementAndGet()
+            printerLock.unlock()
+        }
+    }
+
+    fun sendEscPos(target: String, payload: ByteArray) {
+        if (PrinterTarget.isBluetooth(target)) {
+            throw IllegalArgumentException("ESC/POS is not supported over Zebra BLE target $target")
+        }
+        urgentPrintCount.incrementAndGet()
+        BlePrinterClient.abortActiveQuery()
+        printerLock.lock()
+        try {
+            val (host, port) = PrinterTarget.parseHostPort(target)
+            EscPosProtocol.sendRaw(host, port, payload)
         } finally {
             urgentPrintCount.decrementAndGet()
             printerLock.unlock()

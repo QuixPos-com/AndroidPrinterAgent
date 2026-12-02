@@ -6,6 +6,7 @@ import com.printeragentapp.model.PrinterInfo
 import com.printeragentapp.printer.PrinterManager
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 
 internal class PrinterStatusPoller(
@@ -20,8 +21,10 @@ internal class PrinterStatusPoller(
         private const val STATE_DEDUPE_WINDOW_MS = 3000L
     }
 
+    private val pollMu = ReentrantLock()
     private val stateMu = ReentrantLock()
     private val pollSignal = Object()
+    private val forceNextReport = AtomicBoolean(true)
 
     @Volatile private var lastPostedBody = ""
     @Volatile private var lastPostedTime = 0L
@@ -32,6 +35,11 @@ internal class PrinterStatusPoller(
         }
     }
 
+    fun onPrintersReconnected() {
+        forceNextReport.set(true)
+        wake()
+    }
+
     fun start() {
         Thread({ pollerLoop() }, "ZebraPrinterPoller").apply {
             isDaemon = true
@@ -40,13 +48,35 @@ internal class PrinterStatusPoller(
     }
 
     fun sendPrinterStateUpstream() {
-        val primaryTarget = engine.getPrinters().firstOrNull() ?: return
-        if (engine.getPrimaryPrinterInfo().ip.isEmpty()) {
-            val info = PrinterManager.queryPrinterInfo(primaryTarget)
-            engine.updatePrimaryPrinterInfo(info)
-        }
+        val printers = engine.getPrinters()
+        if (printers.isEmpty()) return
+
+        lastPostedBody = ""
+        ensurePrintersPolled(printers)
+
         engine.logf("Sending printer state upstream after SSE connection...")
-        postStatePayload(jobId = "", jobState = "", detail = "", force = true)
+        postStatePayload(jobId = "", jobState = "", detail = "", force = false)
+    }
+
+    private fun ensurePrintersPolled(printers: List<String>) {
+        pollMu.lock()
+        try {
+            printers.forEachIndexed { index, target ->
+                val existing = engine.getPrinterInfo(target)
+                if (existing == null || !existing.isPolled) {
+                    val info = PrinterManager.queryPrinterInfo(target)
+                    if (index == 0) {
+                        engine.updatePrimaryPrinterInfo(info)
+                        engine.setLastFault(info.errors.toFaultDescription())
+                    } else {
+                        engine.updateSecondaryPrinterInfo(target, info)
+                    }
+                    engine.broadcastEvent("printer", info.toJson())
+                }
+            }
+        } finally {
+            pollMu.unlock()
+        }
     }
 
     fun postStatePayload(jobId: String, jobState: String, detail: String, force: Boolean) {
@@ -56,9 +86,10 @@ internal class PrinterStatusPoller(
             if (cfgSnap.token.isEmpty() || !engine.isBackendConnected()) return
 
             val primaryInfo = engine.getPrimaryPrinterInfo()
+            val printers = engine.getPrinters()
             val bodyStr = buildUpstreamStatePayload(
-                printers = engine.getPrinters(),
-                primaryInfo = primaryInfo,
+                printers = printers,
+                printerLookup = engine::getPrinterInfo,
                 fault = engine.getLastFault(),
                 jobId = jobId,
                 jobState = jobState,
@@ -74,12 +105,13 @@ internal class PrinterStatusPoller(
             lastPostedTime = now
 
             try {
-                val code = apiClient.postPrinterState(cfgSnap, bodyStr)
-                if (code < 300) {
+                val postResult = apiClient.postPrinterState(cfgSnap, bodyStr)
+                if (postResult.statusCode < 300) {
+                    engine.applyAssignedPrinterIds(postResult.assignedPrinters)
                     val labelLenStr = primaryInfo.labelLength?.toString() ?: "null"
                     val pType = primaryInfo.type.ifEmpty { "zpl" }
                     engine.logf(
-                        "Posted printer state upstream: HTTP $code " +
+                        "Posted printer state upstream: HTTP ${postResult.statusCode} " +
                             "(model=\"${primaryInfo.model}\" serial=\"${primaryInfo.serial}\" type=\"$pType\" labelLength=$labelLenStr)"
                     )
                 }
@@ -93,7 +125,6 @@ internal class PrinterStatusPoller(
 
     private fun pollerLoop() {
         var lastPrimaryInfo = PrinterInfo(ip = "")
-        var hasPolledOnce = false
         var wasPrinting = false
 
         while (engine.isRunning()) {
@@ -108,10 +139,9 @@ internal class PrinterStatusPoller(
                         wasPrinting = false
                         engine.logf("Printing finished; resuming status polling.")
                     }
-                    val updated = pollConfiguredPrinters(lastPrimaryInfo, hasPolledOnce)
+                    val updated = pollConfiguredPrinters(lastPrimaryInfo)
                     if (updated != null) {
                         lastPrimaryInfo = updated
-                        hasPolledOnce = true
                     }
                 }
             } catch (e: Exception) {
@@ -135,22 +165,34 @@ internal class PrinterStatusPoller(
             (System.currentTimeMillis() - engine.getLastPrintActivityMs() < PRINT_COOLDOWN_MS)
     }
 
-    private fun pollConfiguredPrinters(lastPrimaryInfo: PrinterInfo, hasPolledOnce: Boolean): PrinterInfo? {
+    private fun pollConfiguredPrinters(lastPrimaryInfo: PrinterInfo): PrinterInfo? {
         if (shouldPausePolling()) return null
         val printers = engine.getPrinters()
-        if (printers.isEmpty()) return null
+        if (printers.isEmpty()) {
+            if (forceNextReport.compareAndSet(true, false) && engine.isPaired() && engine.isBackendConnected()) {
+                Thread { postStatePayload("", "", "", force = true) }.start()
+            }
+            return null
+        }
 
-        val primaryTarget = printers[0]
-        val (primaryInfo, primaryOk) = PrinterManager.tryQueryPrinterInfo(primaryTarget)
-        if (!primaryOk) return null
+        val primaryInfo: PrinterInfo
+        val secondaryChanged: Boolean
+        pollMu.lock()
+        try {
+            if (shouldPausePolling()) return null
+            val primaryTarget = printers[0]
+            val (queriedPrimary, primaryOk) = PrinterManager.tryQueryPrinterInfo(primaryTarget)
+            if (!primaryOk) return null
 
-        engine.updatePrimaryPrinterInfo(primaryInfo)
-        pollSecondaryPrinters(printers.drop(1))
+            primaryInfo = engine.updatePrimaryPrinterInfo(queriedPrimary)
+            secondaryChanged = pollSecondaryPrinters(printers.drop(1))
+            engine.setLastFault(primaryInfo.errors.toFaultDescription())
+        } finally {
+            pollMu.unlock()
+        }
 
-        engine.setLastFault(primaryInfo.errors.toFaultDescription())
-
-        val isInitialPoll = !hasPolledOnce
-        if (!isInitialPoll && lastPrimaryInfo == primaryInfo) {
+        val forceReport = forceNextReport.compareAndSet(true, false)
+        if (!forceReport && !secondaryChanged && lastPrimaryInfo == primaryInfo) {
             return primaryInfo
         }
 
@@ -158,19 +200,22 @@ internal class PrinterStatusPoller(
         logPrinterStatus(primaryInfo)
 
         if (engine.isPaired() && engine.isBackendConnected()) {
-            Thread { postStatePayload("", "", "", force = isInitialPoll) }.start()
+            Thread { postStatePayload("", "", "", force = false) }.start()
         }
         return primaryInfo
     }
 
-    private fun pollSecondaryPrinters(secondaries: List<String>) {
+    private fun pollSecondaryPrinters(secondaries: List<String>): Boolean {
+        var anyChanged = false
         for (target in secondaries) {
             if (shouldPausePolling()) break
             val (secInfo, secOk) = PrinterManager.tryQueryPrinterInfo(target)
             if (secOk && engine.updateSecondaryPrinterInfo(target, secInfo)) {
+                anyChanged = true
                 engine.broadcastEvent("printer", secInfo.toJson())
             }
         }
+        return anyChanged
     }
 
     private fun logPrinterStatus(info: PrinterInfo) {
@@ -183,27 +228,29 @@ internal class PrinterStatusPoller(
         )
     }
 
-    private fun buildUpstreamStatePayload(
+    internal fun buildUpstreamStatePayload(
         printers: List<String>,
-        primaryInfo: PrinterInfo,
+        printerLookup: (String) -> PrinterInfo?,
         fault: String,
         jobId: String,
         jobState: String,
         detail: String,
         fallbackJob: JobReport?
     ): String {
+        val anyTargetPolled = printers.any { printerLookup(it)?.isPolled == true }
+        val includePrinters = printers.isEmpty() || anyTargetPolled || jobId.isEmpty()
+
         val printersJson = JSONArray()
-        if (printers.isNotEmpty()) {
-            for (target in printers) {
-                val pInfo = engine.getPrinterInfo(target) ?: primaryInfo
-                printersJson.put(pInfo.toUpstreamJson())
-            }
-        } else {
-            printersJson.put(primaryInfo.toUpstreamJson())
+        for (target in printers) {
+            val pInfo = printerLookup(target) ?: continue
+            if (!pInfo.isPolled || !pInfo.hasIdentity) continue
+            printersJson.put(pInfo.toUpstreamJson())
         }
 
         val stateObj = JSONObject().apply {
-            put("printers", printersJson)
+            if (includePrinters) {
+                put("printers", printersJson)
+            }
             if (fault.isNotEmpty()) {
                 put("fault", fault)
             }

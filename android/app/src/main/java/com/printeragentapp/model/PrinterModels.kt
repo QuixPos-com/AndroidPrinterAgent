@@ -24,6 +24,15 @@ data class PrinterErrors(
     }
 }
 
+fun normalizePrinterType(raw: String?): String {
+    val cleaned = raw?.trim()?.lowercase().orEmpty()
+    return when (cleaned) {
+        "esc/pos", "esc-pos", "epos" -> "escpos"
+        "zpl2", "zplii" -> "zpl"
+        else -> cleaned
+    }
+}
+
 data class PrinterInfo(
     val ip: String,
     val serial: String = "",
@@ -32,8 +41,15 @@ data class PrinterInfo(
     val labelLength: Int? = null,
     val errors: PrinterErrors = PrinterErrors(),
     val ready: Boolean = false,
-    val status: String = "unpolled"
+    val status: String = "unpolled",
+    val agentPrinterId: Int = 0
 ) {
+    val hasIdentity: Boolean
+        get() = serial.isNotBlank() || model.isNotBlank()
+
+    val isPolled: Boolean
+        get() = status != "unpolled" && status != "connecting"
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("ip", ip)
         put("serial", serial)
@@ -43,6 +59,9 @@ data class PrinterInfo(
         put("errors", errors.toJson())
         put("ready", ready)
         put("status", status)
+        if (agentPrinterId > 0) {
+            put("agentprinterId", agentPrinterId)
+        }
     }
 
     fun toUpstreamJson(): JSONObject = JSONObject().apply {

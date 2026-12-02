@@ -2,8 +2,10 @@ package com.printeragentapp.backend
 
 import com.printeragentapp.config.AgentConfigData
 import com.printeragentapp.config.AgentConfigStore
+import com.printeragentapp.model.AssignedAgentPrinter
+import com.printeragentapp.model.BackendJobDetail
 import com.printeragentapp.model.PairingResult
-import com.printeragentapp.model.PendingBackendJob
+import com.printeragentapp.model.normalizePrinterType
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
@@ -15,6 +17,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+internal data class PostStateResult(
+    val statusCode: Int,
+    val assignedPrinters: List<AssignedAgentPrinter> = emptyList()
+)
 
 internal class BackendApiClient(private val logger: (String) -> Unit) {
 
@@ -90,7 +97,7 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
         }
     }
 
-    fun postPrinterState(cfg: AgentConfigData, bodyJson: String): Int {
+    fun postPrinterState(cfg: AgentConfigData, bodyJson: String): PostStateResult {
         val reqUrl = cfg.endpoint("/state") + "?agentversion=${AgentConfigStore.AGENT_VERSION}"
         val request = authorizedRequest(cfg, reqUrl)
             .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
@@ -98,15 +105,19 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
 
         httpClient.newCall(request).execute().use { resp ->
             val code = resp.code
+            val respText = resp.body?.string().orEmpty()
             if (code >= 300) {
-                val errText = resp.body?.string() ?: ""
-                logger("postState HTTP $code: ${errText.trim()}")
+                logger("postState HTTP $code: ${respText.trim()}")
+                return PostStateResult(statusCode = code)
             }
-            return code
+            return PostStateResult(
+                statusCode = code,
+                assignedPrinters = parseAssignedPrinters(respText)
+            )
         }
     }
 
-    fun fetchJobPayload(cfg: AgentConfigData, jobId: Int): String {
+    fun fetchBackendJob(cfg: AgentConfigData, jobId: Int): BackendJobDetail {
         if (cfg.token.isEmpty()) throw IOException("no auth token")
         val request = authorizedRequest(cfg, cfg.endpoint("jobs/$jobId"))
             .get()
@@ -118,12 +129,13 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
             if (code != 200) {
                 throw IOException("HTTP $code: ${text.trim()}")
             }
-            val json = JSONObject(text)
-            return json.optJSONObject("job")?.optString("data", "") ?: ""
+            val jobObj = JSONObject(text).optJSONObject("job")
+                ?: throw IOException("missing job in response")
+            return parseBackendJobDetail(jobObj, fallbackId = jobId)
         }
     }
 
-    fun fetchPendingJobs(cfg: AgentConfigData): List<PendingBackendJob> {
+    fun fetchPendingJobs(cfg: AgentConfigData): List<BackendJobDetail> {
         if (cfg.token.isEmpty()) return emptyList()
         val request = authorizedRequest(cfg, cfg.endpoint("jobs?state=pending"))
             .get()
@@ -137,19 +149,57 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
                 return emptyList()
             }
             val jobsArr = JSONObject(body).optJSONArray("jobs") ?: return emptyList()
-            val pending = ArrayList<PendingBackendJob>(jobsArr.length())
+            val pending = ArrayList<BackendJobDetail>(jobsArr.length())
             for (i in 0 until jobsArr.length()) {
                 val item = jobsArr.optJSONObject(i) ?: continue
-                pending.add(
-                    PendingBackendJob(
-                        id = item.optInt("id", 0),
-                        agentPrinterId = item.optInt("agentprinterId", 0),
-                        data = item.optString("data", "")
-                    )
-                )
+                pending.add(parseBackendJobDetail(item))
             }
             return pending
         }
+    }
+
+    private fun parseBackendJobDetail(item: JSONObject, fallbackId: Int = 0): BackendJobDetail {
+        return BackendJobDetail(
+            id = item.optInt("id", fallbackId),
+            agentPrinterId = item.optInt("agentprinterId", 0),
+            type = normalizePrinterType(item.optCleanString("type")),
+            printerType = normalizePrinterType(item.optCleanString("printerType")),
+            printerModel = item.optCleanString("printerModel"),
+            printerSerial = item.optCleanString("printerSerial"),
+            data = if (item.isNull("data")) "" else item.optString("data", "")
+        )
+    }
+
+    private fun parseAssignedPrinters(respText: String): List<AssignedAgentPrinter> {
+        if (respText.isBlank()) return emptyList()
+        return try {
+            val printersArr = JSONObject(respText)
+                .optJSONObject("agent")
+                ?.optJSONObject("state")
+                ?.optJSONArray("printers")
+                ?: return emptyList()
+            val result = ArrayList<AssignedAgentPrinter>(printersArr.length())
+            for (i in 0 until printersArr.length()) {
+                val p = printersArr.optJSONObject(i) ?: continue
+                val apId = p.optInt("agentprinterId", 0)
+                if (apId <= 0) continue
+                result.add(
+                    AssignedAgentPrinter(
+                        agentPrinterId = apId,
+                        type = normalizePrinterType(p.optCleanString("type")),
+                        model = p.optCleanString("model"),
+                        serial = p.optCleanString("serial")
+                    )
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun JSONObject.optCleanString(key: String): String {
+        return if (isNull(key)) "" else optString(key, "").trim()
     }
 
     fun markJobProcessing(cfg: AgentConfigData, jobId: Int) {
