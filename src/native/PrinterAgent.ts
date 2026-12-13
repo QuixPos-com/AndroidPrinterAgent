@@ -1,4 +1,5 @@
 import { NativeEventEmitter, NativeModules } from 'react-native';
+import pkg from '../../package.json';
 
 export interface PrinterErrors {
   headOpen: boolean;
@@ -56,6 +57,7 @@ export interface ServiceStatus {
 }
 
 interface PrinterAgentNativeModule {
+  appVersion?: string;
   requestNotificationPermission(): Promise<boolean>;
   requestBluetoothPermissions(): Promise<boolean>;
   startForegroundService(): Promise<string>;
@@ -88,6 +90,7 @@ const fallbackModule = {
 };
 
 export const PrinterAgent = (PrinterAgentModule || fallbackModule) as unknown as PrinterAgentNativeModule;
+export const APP_VERSION: string = (PrinterAgentModule?.appVersion || pkg.version || '').trim();
 export const PrinterAgentEvents = new NativeEventEmitter(
   PrinterAgentModule || (fallbackModule as any),
 );

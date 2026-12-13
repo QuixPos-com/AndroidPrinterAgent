@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
+  Linking,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -10,6 +11,7 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
+  APP_VERSION,
   AgentSnapshot,
   PrinterAgent,
   PrinterAgentEvents,
@@ -20,6 +22,7 @@ import {
   Button,
   Dialog,
   Divider,
+  DownloadIcon,
   ListItem,
   OverflowMenu,
   PlusIcon,
@@ -34,6 +37,7 @@ import { Tone, toneColors, type, useTheme } from './src/ui/theme';
 
 const DEFAULT_API_URL = 'https://dash.quixpos.com';
 const DEFAULT_PORT = '41783';
+export const RELEASES_URL = 'https://github.com/QuixPos-com/AndroidPrinterAgent/releases';
 
 const isBleAddress = (addr: string) => {
   const l = addr.trim().toLowerCase();
@@ -139,6 +143,14 @@ function PrinterAgentMain(): React.JSX.Element {
     snackbarTimerRef.current = setTimeout(() => setSnackbar(null), 4000);
   }, []);
 
+  const handleOpenReleases = useCallback(async () => {
+    try {
+      await Linking.openURL(RELEASES_URL);
+    } catch {
+      showToast(`Browser konnte nicht geöffnet werden: ${RELEASES_URL}`, 'error');
+    }
+  }, [showToast]);
+
   const applySnapshot = useCallback((snap: AgentSnapshot | null) => {
     if (!snap) return;
     setIsRunning(!!snap.running);
@@ -212,6 +224,9 @@ function PrinterAgentMain(): React.JSX.Element {
     return () => {
       stateSub.remove();
       clearInterval(statusPoll);
+      if (snackbarTimerRef.current) {
+        clearTimeout(snackbarTimerRef.current);
+      }
     };
   }, [applySnapshot, loadInitialState]);
 
@@ -583,6 +598,23 @@ function PrinterAgentMain(): React.JSX.Element {
           supporting={port}
           onPress={() => setEdit({ kind: 'port', value: port })}
         />
+
+        <Divider />
+
+        {/* Version */}
+        <SectionHeader title="Version" />
+        <ListItem
+          headline={
+            APP_VERSION
+              ? `Installierte Version: ${APP_VERSION.startsWith('v') ? APP_VERSION : `v${APP_VERSION}`}`
+              : 'App-Version'
+          }
+          supporting="Neue Version prüfen & APK herunterladen"
+          extra="github.com/QuixPos-com/AndroidPrinterAgent/releases"
+          extraColor={t.primary}
+          trailing={<DownloadIcon color={t.primary} />}
+          onPress={handleOpenReleases}
+        />
       </ScrollView>
 
       <Snackbar message={snackbar} bottom={insets.bottom + 12} />
@@ -593,6 +625,7 @@ function PrinterAgentMain(): React.JSX.Element {
         onDismiss={() => setMenuOpen(false)}
         items={[
           { label: 'Nach Druckern suchen', onPress: handleScanPrinters },
+          { label: 'Versionen & Download', onPress: handleOpenReleases },
           { label: 'Beenden', onPress: handleClose },
         ]}
       />

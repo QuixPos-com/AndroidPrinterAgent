@@ -50,6 +50,24 @@ class PrinterAgentModule(private val reactContext: ReactApplicationContext) :
 
     override fun getName(): String = "PrinterAgentModule"
 
+    override fun getConstants(): Map<String, Any?> {
+        val versionName = try {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                reactContext.packageManager.getPackageInfo(
+                    reactContext.packageName,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                reactContext.packageManager.getPackageInfo(reactContext.packageName, 0)
+            }
+            pkgInfo.versionName ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        return mapOf("appVersion" to versionName)
+    }
+
     override fun invalidate() {
         engine.removeListener(this)
         super.invalidate()

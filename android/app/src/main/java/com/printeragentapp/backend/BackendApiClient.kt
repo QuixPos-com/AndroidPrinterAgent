@@ -1,5 +1,7 @@
 package com.printeragentapp.backend
 
+import android.content.Context
+import com.google.net.cronet.okhttptransport.CronetInterceptor
 import com.printeragentapp.config.AgentConfigData
 import com.printeragentapp.config.AgentConfigStore
 import com.printeragentapp.model.AssignedAgentPrinter
@@ -8,13 +10,16 @@ import com.printeragentapp.model.PairingResult
 import com.printeragentapp.model.normalizePrinterType
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.chromium.net.CronetEngine
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -23,26 +28,56 @@ internal data class PostStateResult(
     val assignedPrinters: List<AssignedAgentPrinter> = emptyList()
 )
 
-internal class BackendApiClient(private val logger: (String) -> Unit) {
+internal class BackendApiClient(
+    appContext: Context,
+    initialApiUrl: String = AgentConfigStore.DEFAULT_API_URL,
+    private val logger: (String) -> Unit
+) {
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val EMPTY_BODY: RequestBody = ByteArray(0).toRequestBody(null)
+        private const val CRONET_CACHE_SIZE_BYTES = 1024L * 1024L
+
+        fun formatProtocol(protocol: Protocol): String = when (protocol) {
+            Protocol.QUIC -> "HTTP/3"
+            Protocol.HTTP_2 -> "HTTP/2"
+            Protocol.HTTP_1_1 -> "HTTP/1.1"
+            else -> protocol.toString()
+        }
+
+        private fun extractHttpsHostPort(rawUrl: String): Pair<String, Int>? {
+            val clean = AgentConfigStore.cleanApiUrl(rawUrl)
+            val parsed = clean.toHttpUrlOrNull() ?: return null
+            if (!parsed.isHttps) return null
+            return parsed.host to parsed.port
+        }
     }
 
     private val sharedConnectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
 
-    val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(sharedConnectionPool)
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val cronetEngine: CronetEngine? = buildCronetEngine(appContext.applicationContext, initialApiUrl)
+    private val cronetInterceptor: CronetInterceptor? = cronetEngine?.let {
+        CronetInterceptor.newBuilder(it).build()
+    }
+
+    val isHttp3Enabled: Boolean
+        get() = cronetInterceptor != null
+
+    val httpClient: OkHttpClient = OkHttpClient.Builder().apply {
+        connectionPool(sharedConnectionPool)
+        connectTimeout(5, TimeUnit.SECONDS)
+        readTimeout(10, TimeUnit.SECONDS)
+        writeTimeout(10, TimeUnit.SECONDS)
+        callTimeout(15, TimeUnit.SECONDS)
+        retryOnConnectionFailure(true)
+        cronetInterceptor?.let { addInterceptor(it) }
+    }.build()
 
     /**
-     * Dedicated HTTP/1.1 client so each SSE stream (and 200s handover stream) uses its own
-     * TCP/TLS socket instead of multiplexing onto an aging HTTP/2 connection.
+     * SSE client backed by OkHttp 5.5.1 + Cronet HTTP/3 (QUIC) with an extended read timeout
+     * matching the 15s server heartbeat / 30s watchdog and no overall call timeout.
+     * Falls back to dedicated HTTP/1.1 sockets if Cronet is unavailable.
      */
     fun createSseHttpClient(): OkHttpClient {
         val ssePool = ConnectionPool(4, 1, TimeUnit.MINUTES)
@@ -50,14 +85,50 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
             maxRequests = 16
             maxRequestsPerHost = 8
         }
-        return httpClient.newBuilder()
-            .connectionPool(ssePool)
-            .dispatcher(sseDispatcher)
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(false)
-            .build()
+        return httpClient.newBuilder().apply {
+            connectionPool(ssePool)
+            dispatcher(sseDispatcher)
+            connectTimeout(8, TimeUnit.SECONDS)
+            readTimeout(35, TimeUnit.SECONDS)
+            callTimeout(0, TimeUnit.MILLISECONDS)
+            retryOnConnectionFailure(false)
+            if (cronetInterceptor == null) {
+                protocols(listOf(Protocol.HTTP_1_1))
+            }
+        }.build()
+    }
+
+    private fun buildCronetEngine(context: Context, initialApiUrl: String): CronetEngine? {
+        return try {
+            val builder = CronetEngine.Builder(context)
+                .enableQuic(true)
+                .enableHttp2(true)
+                .enableBrotli(true)
+
+            val cacheDir = File(context.cacheDir, "cronet_http3")
+            if (cacheDir.exists() || cacheDir.mkdirs()) {
+                builder
+                    .setStoragePath(cacheDir.absolutePath)
+                    .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK_NO_HTTP, CRONET_CACHE_SIZE_BYTES)
+            } else {
+                builder.enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISABLED, 0L)
+            }
+
+            val quicHints = linkedSetOf<Pair<String, Int>>()
+            extractHttpsHostPort(AgentConfigStore.DEFAULT_API_URL)?.let { quicHints.add(it) }
+            extractHttpsHostPort(initialApiUrl)?.let { quicHints.add(it) }
+            for ((host, port) in quicHints) {
+                builder.addQuicHint(host, port, port)
+            }
+
+            val engine = builder.build()
+            val hintsLabel = quicHints.joinToString(", ") { "${it.first}:${it.second}" }
+            logger("HTTP/3 transport ready (OkHttp 5.5.1 + ${engine.versionString}, QUIC hints: [$hintsLabel])")
+            engine
+        } catch (t: Throwable) {
+            logger("Cronet HTTP/3 init failed (${t.message}); falling back to OkHttp 5.5.1 (HTTP/2 / HTTP/1.1)")
+            null
+        }
     }
 
     fun pair(cfg: AgentConfigData, cleanPin: String): PairingResult {
@@ -77,9 +148,10 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
 
         httpClient.newCall(request).execute().use { resp ->
             val code = resp.code
-            val respText = resp.body?.string() ?: ""
+            val respText = resp.body.string()
+            val proto = formatProtocol(resp.protocol)
             if (code != 200) {
-                throw IllegalStateException("pairing failed (HTTP $code): ${respText.trim()}")
+                throw IllegalStateException("pairing failed (HTTP $code via $proto): ${respText.trim()}")
             }
 
             val json = JSONObject(respText)
@@ -105,7 +177,7 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
 
         httpClient.newCall(request).execute().use { resp ->
             val code = resp.code
-            val respText = resp.body?.string().orEmpty()
+            val respText = resp.body.string()
             if (code >= 300) {
                 logger("postState HTTP $code: ${respText.trim()}")
                 return PostStateResult(statusCode = code)
@@ -125,7 +197,7 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
 
         httpClient.newCall(request).execute().use { resp ->
             val code = resp.code
-            val text = resp.body?.string() ?: ""
+            val text = resp.body.string()
             if (code != 200) {
                 throw IOException("HTTP $code: ${text.trim()}")
             }
@@ -143,7 +215,7 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
 
         httpClient.newCall(request).execute().use { resp ->
             val code = resp.code
-            val body = resp.body?.string() ?: ""
+            val body = resp.body.string()
             if (code != 200) {
                 logger("drainBacklog HTTP $code: ${body.trim()}")
                 return emptyList()
@@ -228,7 +300,7 @@ internal class BackendApiClient(private val logger: (String) -> Unit) {
         try {
             httpClient.newCall(builder.build()).execute().use { resp ->
                 if (resp.code >= 300) {
-                    val err = resp.body?.string() ?: ""
+                    val err = resp.body.string()
                     logger("$subpath HTTP ${resp.code}: ${err.trim()}")
                 }
             }

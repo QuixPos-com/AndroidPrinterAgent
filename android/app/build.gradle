@@ -82,8 +82,8 @@ android {
         applicationId "com.printeragentapp"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 6
-        versionName "0.0.6"
+        versionCode 7
+        versionName "0.0.7"
     }
     signingConfigs {
         debug {
@@ -110,6 +110,13 @@ android {
 dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
+
+    // Upgrade OkHttp to 5.5.1 and back it with Cronet for HTTP/3 (QUIC) support
+    implementation(platform("com.squareup.okhttp3:okhttp-bom:5.5.1"))
+    implementation("com.squareup.okhttp3:okhttp")
+    implementation("com.squareup.okhttp3:okhttp-urlconnection")
+    implementation("com.google.net.cronet:cronet-okhttp:0.1.2")
+    implementation("org.chromium.net:cronet-bundled:500.1.0")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")

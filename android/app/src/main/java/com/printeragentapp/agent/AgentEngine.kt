@@ -44,7 +44,11 @@ class AgentEngine private constructor(internal val appContext: Context) {
     private val reloadMu = ReentrantLock()
     private val stateStore = AgentStateStore(AgentConfigStore.load(appContext))
     private val eventBus = AgentEventBus()
-    private val apiClient = BackendApiClient(::logf)
+    private val apiClient = BackendApiClient(
+        appContext = appContext,
+        initialApiUrl = stateStore.getConfigSnapshot().apiUrl,
+        logger = ::logf
+    )
     private val jobWorker = JobQueueWorker(this, apiClient)
     private val sseManager = SseStreamManager(this, apiClient)
     private val printerPoller = PrinterStatusPoller(this, apiClient)

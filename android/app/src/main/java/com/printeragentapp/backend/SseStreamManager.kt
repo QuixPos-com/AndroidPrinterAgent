@@ -430,17 +430,17 @@ internal class SseStreamManager(
         call.execute().use { resp ->
             val code = resp.code
             if (code == 401) {
-                val errBody = resp.body?.string() ?: ""
+                val errBody = resp.body.string()
                 throw UnauthorizedSseException("HTTP 401: ${errBody.trim()}")
             }
             if (code != 200) {
-                val errBody = resp.body?.string() ?: ""
+                val errBody = resp.body.string()
                 throw IOException("HTTP $code: ${errBody.trim()}")
             }
 
-            val body = resp.body ?: throw IOException("empty SSE response body")
+            val body = resp.body
             if (!isHandoverSnap) {
-                engine.logf("SSE connected to $base")
+                engine.logf("SSE connected to $base (${BackendApiClient.formatProtocol(resp.protocol)})")
             }
 
             SseFrameReader.readStream(

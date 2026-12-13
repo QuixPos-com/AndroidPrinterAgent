@@ -220,6 +220,16 @@ export function PlusIcon({ color }: { color: string }) {
   );
 }
 
+export function DownloadIcon({ color }: { color: string }) {
+  return (
+    <View style={styles.icon24}>
+      <View style={[styles.downloadShaft, { backgroundColor: color }]} />
+      <View style={[styles.downloadChevron, { borderColor: color }]} />
+      <View style={[styles.downloadBar, { backgroundColor: color }]} />
+    </View>
+  );
+}
+
 export function Divider({ inset = 0 }: { inset?: number }) {
   const t = useTheme();
   return <View style={[styles.divider, { marginLeft: inset, backgroundColor: t.outlineVariant }]} />;
@@ -544,6 +554,30 @@ const styles = StyleSheet.create({
     position: 'absolute',
     width: 2,
     height: 14,
+  },
+  downloadShaft: {
+    position: 'absolute',
+    left: 11,
+    top: 3,
+    width: 2,
+    height: 11,
+  },
+  downloadChevron: {
+    position: 'absolute',
+    left: 8,
+    top: 7,
+    width: 8,
+    height: 8,
+    borderRightWidth: 2,
+    borderBottomWidth: 2,
+    transform: [{ rotate: '45deg' }],
+  },
+  downloadBar: {
+    position: 'absolute',
+    left: 5,
+    bottom: 3,
+    width: 14,
+    height: 2,
   },
   divider: {
     height: StyleSheet.hairlineWidth,
