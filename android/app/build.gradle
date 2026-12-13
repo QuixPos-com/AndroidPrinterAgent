@@ -72,6 +72,13 @@ def enableProguardInReleaseBuilds = false
  */
 def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
 
+def resolvedVersionCode = project.hasProperty("appVersionCode")
+    ? project.property("appVersionCode").toString().toInteger()
+    : 7
+def resolvedVersionName = project.hasProperty("appVersionName")
+    ? project.property("appVersionName").toString()
+    : "0.0.7"
+
 android {
     ndkVersion rootProject.ext.ndkVersion
     buildToolsVersion rootProject.ext.buildToolsVersion
@@ -103,6 +110,15 @@ android {
             signingConfig signingConfigs.debug
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.each { output ->
+            output.versionCode.set(resolvedVersionCode)
+            output.versionName.set(resolvedVersionName)
         }
     }
 }

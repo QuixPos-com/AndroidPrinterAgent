@@ -63,6 +63,9 @@ yarn-error.log
 # Temporary files created by Metro to check the health of the file watcher
 .metro-health-check*
 
+# Incremental build stamps and Docker container helper files
+/.build-cache/
+
 # testing
 /coverage
 
